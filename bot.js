@@ -18,6 +18,7 @@ const qrcode = require("qrcode-terminal");
 const pino = require("pino");
 const fs = require("fs");
 const path = require("path");
+const https = require("https");
 
 // Anti-crash: jangan biarkan error kecil matiin bot
 process.on("uncaughtException", (e) => console.log("⚠️ uncaughtException:", e.message));
@@ -27,6 +28,124 @@ process.on("unhandledRejection", (e) => console.log("⚠️ unhandledRejection:"
 const SETTINGS_PATH = path.join(__dirname, "settings.json");
 const DATA_PATH = path.join(__dirname, "data.json");
 const AUTH_DIR = path.join(__dirname, "auth");
+
+// ---------- GitHub Gist Sync ----------
+const GIST_ID    = process.env.GIST_ID    || "";
+const GIST_TOKEN = process.env.GIST_TOKEN || "";
+const GIST_ENABLED = !!(GIST_ID && GIST_TOKEN);
+
+// tracking status sync
+let lastGistSync = null;   // timestamp sync terakhir berhasil
+let gistSyncTimer = null;  // debounce timer
+let gistSyncPending = false;
+
+// Helper: raw HTTPS request (tidak perlu axios)
+function httpsRequest(options, body = null) {
+  return new Promise((resolve, reject) => {
+    const req = https.request(options, (res) => {
+      let raw = "";
+      res.on("data", (c) => (raw += c));
+      res.on("end", () => {
+        try {
+          resolve({ status: res.statusCode, body: JSON.parse(raw) });
+        } catch {
+          resolve({ status: res.statusCode, body: raw });
+        }
+      });
+    });
+    req.on("error", reject);
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+// Ambil data.json dan settings.json dari Gist
+async function loadFromGist() {
+  if (!GIST_ENABLED) return null;
+  try {
+    console.log("[GIST] Mengambil data dari GitHub Gist...");
+    const res = await httpsRequest({
+      hostname: "api.github.com",
+      path: `/gists/${GIST_ID}`,
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${GIST_TOKEN}`,
+        "User-Agent":  "zippy-wabot",
+        Accept:        "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+      },
+    });
+    if (res.status !== 200) {
+      console.log(`[GIST] Gagal fetch (HTTP ${res.status}). Pakai data lokal.`);
+      return null;
+    }
+    const files = res.body.files || {};
+    let loadedData = null, loadedSettings = null;
+
+    if (files["data.json"]?.content) {
+      try {
+        loadedData = JSON.parse(files["data.json"].content);
+        console.log("[GIST] ✅ data.json berhasil dimuat dari Gist.");
+      } catch { console.log("[GIST] ⚠️ data.json di Gist tidak valid JSON."); }
+    }
+    if (files["settings.json"]?.content) {
+      try {
+        loadedSettings = JSON.parse(files["settings.json"].content);
+        console.log("[GIST] ✅ settings.json berhasil dimuat dari Gist.");
+      } catch { console.log("[GIST] ⚠️ settings.json di Gist tidak valid JSON."); }
+    }
+    return { loadedData, loadedSettings };
+  } catch (e) {
+    console.log("[GIST] Error saat fetch:", e.message, "— pakai data lokal.");
+    return null;
+  }
+}
+
+// Push data.json + settings.json ke Gist (dipanggil dengan debounce)
+async function pushToGist() {
+  if (!GIST_ENABLED) return;
+  gistSyncPending = false;
+  try {
+    const body = JSON.stringify({
+      files: {
+        "data.json":     { content: JSON.stringify(data, null, 2) },
+        "settings.json": { content: JSON.stringify(settings, null, 2) },
+      },
+    });
+    const res = await httpsRequest(
+      {
+        hostname: "api.github.com",
+        path: `/gists/${GIST_ID}`,
+        method: "PATCH",
+        headers: {
+          Authorization:           `Bearer ${GIST_TOKEN}`,
+          "User-Agent":            "zippy-wabot",
+          Accept:                  "application/vnd.github+json",
+          "X-GitHub-Api-Version":  "2022-11-28",
+          "Content-Type":          "application/json",
+          "Content-Length":        Buffer.byteLength(body),
+        },
+      },
+      body
+    );
+    if (res.status === 200) {
+      lastGistSync = new Date();
+      console.log(`[GIST] ✅ Sync berhasil — ${lastGistSync.toLocaleTimeString("id-ID")}`);
+    } else {
+      console.log(`[GIST] ⚠️ Sync gagal HTTP ${res.status}`);
+    }
+  } catch (e) {
+    console.log("[GIST] ⚠️ Error saat push:", e.message);
+  }
+}
+
+// Jadwalkan sync dengan debounce 30 detik (anti-spam API)
+function scheduleGistSync() {
+  if (!GIST_ENABLED) return;
+  if (gistSyncTimer) clearTimeout(gistSyncTimer);
+  gistSyncPending = true;
+  gistSyncTimer = setTimeout(() => pushToGist(), 30_000);
+}
 
 // ---------- Load settings & data ----------
 const settings = JSON.parse(fs.readFileSync(SETTINGS_PATH, "utf8"));
@@ -63,6 +182,12 @@ if (fs.existsSync(DATA_PATH)) {
 }
 function saveData() {
   fs.writeFileSync(DATA_PATH, JSON.stringify(data, null, 2));
+  scheduleGistSync(); // <-- sync ke Gist (debounced 30 detik)
+}
+// juga sync settings saat keyword berubah
+function saveSettings() {
+  fs.writeFileSync(SETTINGS_PATH, JSON.stringify(settings, null, 2));
+  scheduleGistSync();
 }
 
 // ---------- Helpers ----------
@@ -162,6 +287,25 @@ function pruneOld() {
 
 // ---------- Main ----------
 async function start() {
+  // ---- Load data dari Gist (kalau GIST_ENABLED), fallback ke lokal ----
+  if (GIST_ENABLED) {
+    const gistResult = await loadFromGist();
+    if (gistResult) {
+      if (gistResult.loadedData) {
+        data = { ...data, ...gistResult.loadedData };
+        // simpan ke lokal agar fallback juga up-to-date
+        fs.writeFileSync(DATA_PATH, JSON.stringify(data, null, 2));
+      }
+      if (gistResult.loadedSettings) {
+        // merge: pertahankan ownerNumber dari lokal jika tidak ada di Gist
+        Object.assign(settings, gistResult.loadedSettings);
+        fs.writeFileSync(SETTINGS_PATH, JSON.stringify(settings, null, 2));
+      }
+    }
+  } else {
+    console.log("[GIST] GIST_ID / GIST_TOKEN tidak di-set. Data hanya tersimpan lokal.");
+  }
+
   const { state, saveCreds } = await useMultiFileAuthState('sesi_baru');
   const { version } = await fetchLatestBaileysVersion();
 
@@ -435,6 +579,9 @@ async function handleCommand(sock, hubJid, text) {
           "*.jadwalkan YYYY-MM-DD HH:MM* — jadwalkan broadcast (bisa banyak)\n" +
           "*.jadwal* — lihat daftar jadwal\n" +
           "*.hapusjadwal <id>* — hapus jadwal\n\n" +
+          "━━━ *CLOUD SYNC* ━━━\n" +
+          "*.gist* — info status Gist sync\n" +
+          "*.sync* — force sync data ke GitHub Gist\n\n" +
           "💡 Spin text: tulis *{halo|hai|hi} kak* di pesan, bot pilih acak tiap kirim.\n" +
           "💡 Sticker: kirim foto + caption *.sticker* → bot balas bentuk stiker."
       );
@@ -549,7 +696,7 @@ async function handleCommand(sock, hubJid, text) {
         const word = parts.slice(2).join(" ").toLowerCase();
         if (word && !settings.keywords.includes(word)) {
           settings.keywords.push(word);
-          fs.writeFileSync(SETTINGS_PATH, JSON.stringify(settings, null, 2));
+          saveSettings();
           await reply(`✅ Keyword ditambah: "${word}"`);
         } else await reply("Keyword kosong / sudah ada.");
       } else if (sub === "del") {
@@ -557,7 +704,7 @@ async function handleCommand(sock, hubJid, text) {
         const i = settings.keywords.indexOf(word);
         if (i >= 0) {
           settings.keywords.splice(i, 1);
-          fs.writeFileSync(SETTINGS_PATH, JSON.stringify(settings, null, 2));
+          saveSettings();
           await reply(`🗑️ Keyword dihapus: "${word}"`);
         } else await reply("Keyword gak ketemu.");
       }
@@ -597,8 +744,60 @@ async function handleCommand(sock, hubJid, text) {
     }
 
     case ".ping":
-      await reply(`🟢 Bot aktif. ${fmtTime()}\nDipantau: ${Object.keys(data.monitored).length} grup | Pending: ${Object.keys(data.pending).length}`);
+      await reply(
+        `🟢 Bot aktif. ${fmtTime()}\n` +
+        `Dipantau: ${Object.keys(data.monitored).length} grup | Pending: ${Object.keys(data.pending).length}\n` +
+        (GIST_ENABLED
+          ? `☁️ Gist sync: ${lastGistSync ? lastGistSync.toLocaleString("id-ID") : "belum sync"}${gistSyncPending ? " (antri...)" : ""}`
+          : "⚠️ Gist: tidak aktif (GIST_ID/GIST_TOKEN belum di-set)")
+      );
       break;
+
+    case ".sync": {
+      if (!GIST_ENABLED) {
+        await reply("❌ Gist tidak aktif. Set GIST_ID dan GIST_TOKEN di environment variables Railway.");
+        break;
+      }
+      await reply("☁️ Memulai sync manual ke GitHub Gist...");
+      if (gistSyncTimer) { clearTimeout(gistSyncTimer); gistSyncTimer = null; }
+      await pushToGist();
+      await reply(
+        lastGistSync
+          ? `✅ Sync berhasil!\n📅 Waktu: ${lastGistSync.toLocaleString("id-ID")}\n📦 Data: ${Object.keys(data.monitored).length} grup dipantau, ${settings.keywords.length} keyword`
+          : "❌ Sync gagal. Cek console log untuk detail."
+      );
+      break;
+    }
+
+    case ".gist": {
+      if (!GIST_ENABLED) {
+        await reply(
+          "❌ *Gist Sync: TIDAK AKTIF*\n\n" +
+          "Tambahkan 2 variable di Railway dashboard:\n" +
+          "• `GIST_ID` — ID Gist kamu\n" +
+          "• `GIST_TOKEN` — GitHub Personal Access Token (scope: gist)\n\n" +
+          "Cara buat:\n" +
+          "1. Buka github.com/gist → buat Gist baru (file: `data.json`, isi: `{}`)\n" +
+          "2. Copy ID dari URL-nya\n" +
+          "3. github.com/settings/tokens → Generate new token → centang scope *gist*"
+        );
+        break;
+      }
+      await reply(
+        `☁️ *Gist Sync: AKTIF* ✅\n\n` +
+        `🔑 Gist ID: \`${GIST_ID}\`\n` +
+        `🕐 Sync terakhir: ${lastGistSync ? lastGistSync.toLocaleString("id-ID") : "belum ada"}\n` +
+        `📌 Status: ${gistSyncPending ? "⏳ antri sync..." : "✅ up-to-date"}\n\n` +
+        `📦 Data yang disync:\n` +
+        `• ${Object.keys(data.monitored).length} grup dipantau\n` +
+        `• ${Object.keys(data.pending).length} notif pending\n` +
+        `• ${settings.keywords.length} keyword\n` +
+        `• Stats ${Object.keys(data.stats?.daily || {}).length} hari\n\n` +
+        `_Sync otomatis 30 detik setelah setiap perubahan data._\n` +
+        `Ketik *.sync* untuk force sync sekarang.`
+      );
+      break;
+    }
 
     // ========== BROADCAST ==========
     case ".addnomor": {
