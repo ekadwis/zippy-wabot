@@ -1322,12 +1322,13 @@ async function handleCommand(sock, hubJid, text) {
       }
 
       if (sub === "add") {
-        const timeStr = parts[2];
-        const textStr = parts.slice(3).join(" ").trim();
-        if (!timeStr || !/^\d{1,2}:\d{2}$/.test(timeStr)) {
+        const match = text.match(/^\.rtn\s+add\s+(\d{1,2}:\d{2})\s*([\s\S]*)$/i);
+        if (!match) {
           await reply("Format: *.rtn add <HH:MM> <isi pesan>*\nContoh: .rtn add 12:00 {Siang kak|Halo}! Ready akun netflix...\n\n_Bisa juga kirim foto dengan caption .rtn add <HH:MM> <pesan>_");
           break;
         }
+        const timeStr = match[1];
+        const textStr = match[2].trim();
         const [h, m] = timeStr.split(":");
         const padTime = `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
         data.routineSeq = (data.routineSeq || 0) + 1;
@@ -1347,13 +1348,14 @@ async function handleCommand(sock, hubJid, text) {
       }
 
       if (sub === "addimg") {
-        const timeStr = parts[2];
-        const urlStr = parts[3];
-        const textStr = parts.slice(4).join(" ").trim();
-        if (!timeStr || !/^\d{1,2}:\d{2}$/.test(timeStr) || !urlStr || !/^https?:\/\//i.test(urlStr)) {
+        const match = text.match(/^\.rtn\s+addimg\s+(\d{1,2}:\d{2})\s+(\S+)\s*([\s\S]*)$/i);
+        if (!match || !/^https?:\/\//i.test(match[2])) {
           await reply("Format: *.rtn addimg <HH:MM> <URL_GAMBAR> <isi pesan>*\nContoh: .rtn addimg 12:00 https://i.imgur.com/xyz.jpg Promo siang kak");
           break;
         }
+        const timeStr = match[1];
+        const urlStr = match[2];
+        const textStr = match[3].trim();
         const [h, m] = timeStr.split(":");
         const padTime = `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
         data.routineSeq = (data.routineSeq || 0) + 1;
