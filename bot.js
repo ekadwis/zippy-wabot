@@ -27,10 +27,10 @@ process.on("unhandledRejection", (e) => console.log("⚠️ unhandledRejection:"
 // ---------- File paths ----------
 const SETTINGS_PATH = path.join(__dirname, "settings.json");
 const DATA_PATH = path.join(__dirname, "data.json");
-const AUTH_DIR = path.join(__dirname, "auth");
+const AUTH_DIR = path.join(__dirname, "sesi_baru");
 
 // ---------- GitHub Gist Sync ----------
-const GIST_ID    = process.env.GIST_ID    || "";
+const GIST_ID = process.env.GIST_ID || "";
 const GIST_TOKEN = process.env.GIST_TOKEN || "";
 const GIST_ENABLED = !!(GIST_ID && GIST_TOKEN);
 
@@ -70,8 +70,8 @@ async function loadFromGist() {
       method: "GET",
       headers: {
         Authorization: `Bearer ${GIST_TOKEN}`,
-        "User-Agent":  "zippy-wabot",
-        Accept:        "application/vnd.github+json",
+        "User-Agent": "zippy-wabot",
+        Accept: "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
       },
     });
@@ -108,7 +108,7 @@ async function pushToGist() {
   try {
     const body = JSON.stringify({
       files: {
-        "data.json":     { content: JSON.stringify(data, null, 2) },
+        "data.json": { content: JSON.stringify(data, null, 2) },
         "settings.json": { content: JSON.stringify(settings, null, 2) },
       },
     });
@@ -118,12 +118,12 @@ async function pushToGist() {
         path: `/gists/${GIST_ID}`,
         method: "PATCH",
         headers: {
-          Authorization:           `Bearer ${GIST_TOKEN}`,
-          "User-Agent":            "zippy-wabot",
-          Accept:                  "application/vnd.github+json",
-          "X-GitHub-Api-Version":  "2022-11-28",
-          "Content-Type":          "application/json",
-          "Content-Length":        Buffer.byteLength(body),
+          Authorization: `Bearer ${GIST_TOKEN}`,
+          "User-Agent": "zippy-wabot",
+          Accept: "application/vnd.github+json",
+          "X-GitHub-Api-Version": "2022-11-28",
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(body),
         },
       },
       body
@@ -157,7 +157,7 @@ let data = {
   seen: {}, // grup yang sudah pernah dilaporkan (biar gak spam)
   monitored: {}, // { groupJid: { prefix, name, counter } }
   pending: {}, // { kode: { jid, name, number, message, time } }
-  // ---- broadcast ----
+  // ---- broadcast perorangan (sekali jalan) ----
   bcNumbers: [], // daftar nomor tujuan (sekali pakai)
   bcText: "", // isi pesan / caption
   bcImage: null, // path lokal atau URL gambar
@@ -165,12 +165,20 @@ let data = {
   bcDelayMax: 100, // jeda max antar pesan (detik)
   schedules: [], // jadwal broadcast: [{id, runAt, numbers, text, image, delayMin, delayMax}]
   scheduleSeq: 0, // counter id jadwal
+  // ---- routine group broadcast (promosi rutin harian ke grup) ----
+  routineTargets: [], // daftar grup target promosi: [{ jid, name }]
+  routines: [], // jadwal routine harian: [{ id, time, text, image, enabled, lastRunDate }]
+  routineSeq: 0, // counter id routine
+  routineDelayMin: 20, // jeda min antar grup (detik)
+  routineDelayMax: 40, // jeda max antar grup (detik)
   stats: { log: [], daily: {} }, // log notif + agregat harian
 };
 
-// state broadcast (tidak disimpan)
+// state broadcast & routine (tidak disimpan)
 let bcRunning = false;
 let bcStop = false;
+let rtnRunning = false;
+let rtnStop = false;
 let sockRef = null; // referensi socket aktif untuk scheduler
 let schedulerStarted = false;
 if (fs.existsSync(DATA_PATH)) {
@@ -306,7 +314,7 @@ async function start() {
     console.log("[GIST] GIST_ID / GIST_TOKEN tidak di-set. Data hanya tersimpan lokal.");
   }
 
-  const { state, saveCreds } = await useMultiFileAuthState('sesi_baru');
+  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
   const { version } = await fetchLatestBaileysVersion();
 
   const sock = makeWASocket({
@@ -392,9 +400,10 @@ async function handleMessage(sock, msg) {
     }
   }
 
-  // simpan gambar broadcast: kirim FOTO dengan caption .setgambar di hub
+  // simpan gambar broadcast / routine: kirim FOTO di hub
   if (jid === data.hubJid && isOwner(sender) && msg.message?.imageMessage) {
-    const cap = (msg.message.imageMessage.caption || "").trim().toLowerCase();
+    const rawCap = (msg.message.imageMessage.caption || "").trim();
+    const cap = rawCap.toLowerCase();
     if (cap === ".setgambar") {
       try {
         const buf = await downloadMediaMessage(
@@ -410,6 +419,55 @@ async function handleMessage(sock, msg) {
         await sock.sendMessage(jid, { text: "✅ Gambar broadcast disimpan. Cek dengan *.lihatpesan*" });
       } catch (e) {
         await sock.sendMessage(jid, { text: "❌ Gagal simpan gambar: " + e.message });
+      }
+      return;
+    }
+    // jika kirim foto + caption: .rtn add <HH:MM> <pesan>
+    if (cap.startsWith(".rtn add ") || cap.startsWith(".rtn add\n")) {
+      try {
+        const rest = rawCap.substring(8).trim();
+        const parts = rest.split(/\s+/);
+        const timeStr = parts[0];
+        const textStr = rest.substring(timeStr.length).trim();
+
+        if (!/^\d{1,2}:\d{2}$/.test(timeStr)) {
+          await sock.sendMessage(jid, { text: "❌ Format jam salah. Contoh caption: *.rtn add 12:00 Promo siang kak*" });
+          return;
+        }
+        const [h, m] = timeStr.split(":");
+        const padTime = `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+
+        const buf = await downloadMediaMessage(
+          msg,
+          "buffer",
+          {},
+          { logger: pino({ level: "silent" }), reuploadRequest: sock.updateMediaMessage }
+        );
+        data.routineSeq = (data.routineSeq || 0) + 1;
+        const id = "rtn" + data.routineSeq;
+        const imgPath = path.join(__dirname, `routine_${id}.jpg`);
+        fs.writeFileSync(imgPath, buf);
+
+        if (!data.routines) data.routines = [];
+        data.routines.push({
+          id,
+          time: padTime,
+          text: textStr,
+          image: imgPath,
+          enabled: true,
+          lastRunDate: null,
+        });
+        saveData();
+        await sock.sendMessage(jid, {
+          text:
+            `✅ Routine *${id}* (+FOTO) berhasil dibuat!\n\n` +
+            `⏰ Jam: *${padTime}* WIB setiap hari\n` +
+            `🖼️ Gambar: Tersimpan\n` +
+            `💬 Pesan:\n${textStr || "(hanya gambar)"}\n\n` +
+            `👥 Target: ${data.routineTargets?.length || 0} grup (cek *.rtn grup*)`,
+        });
+      } catch (e) {
+        await sock.sendMessage(jid, { text: "❌ Gagal membuat routine foto: " + e.message });
       }
       return;
     }
@@ -465,7 +523,7 @@ async function handleMessage(sock, msg) {
       try {
         const md = await sock.groupMetadata(jid);
         name = md.subject || jid;
-      } catch (e) {}
+      } catch (e) { }
       await sock.sendMessage(data.hubJid, {
         text:
           `🆕 *Grup baru terdeteksi* (belum dipantau)\n` +
@@ -549,41 +607,55 @@ async function handleCommand(sock, hubJid, text) {
     case ".help":
       await reply(
         "📋 *PERINTAH ZIPPY BOT*\n\n" +
-          "━━━ *NOTIF GRUP (internal)* ━━━\n" +
-          "*.groups* — list grup + JID\n" +
-          "*.addjid <jid> <prefix> <nama>* — pantau grup\n" +
-          "*.add <index> <prefix> <nama>* — pantau via index\n" +
-          "*.del <prefix>* — berhenti pantau\n" +
-          "*.resetgrup yakin* — hapus SEMUA pantauan\n" +
-          "*.monitored* — list grup dipantau\n" +
-          "*.list* — notif belum direspon\n" +
-          "*<kode> done* — tandai selesai (mis: thr0001 done)\n" +
-          "*.reply <kode> <isi>* — balas langsung ke pengirim (via owner)\n" +
-          "*.donesemua* — tandai SEMUA notif selesai\n" +
-          "*.stats [hari]* — statistik notif (default 7)\n" +
-          "*.scan on/off/reset* — deteksi grup baru\n" +
-          "*.kw* / *.kw add <kata>* / *.kw del <kata>* — keyword\n" +
-          "*.ping* — cek bot hidup\n" +
-          "*.sethere* — set hub notif\n\n" +
-          "━━━ *BROADCAST WA (promosi)* ━━━\n" +
-          "*.addnomor 628.., 628..* — tambah nomor tujuan\n" +
-          "*.listnomor* — lihat daftar nomor\n" +
-          "*.clearnomor* — kosongkan nomor\n" +
-          "*.pesan <teks>* — set isi pesan/caption\n" +
-          "*.setgambar <url>* — set gambar (atau kirim foto + caption .setgambar)\n" +
-          "*.hapusgambar* — hapus gambar\n" +
-          "*.lihatpesan* — preview pesan\n" +
-          "*.setjeda <min> <max>* — jeda antar pesan (detik)\n" +
-          "*.broadcast* — mulai kirim (perlu konfirmasi)\n" +
-          "*.stopbc* — hentikan broadcast berjalan\n" +
-          "*.jadwalkan YYYY-MM-DD HH:MM* — jadwalkan broadcast (bisa banyak)\n" +
-          "*.jadwal* — lihat daftar jadwal\n" +
-          "*.hapusjadwal <id>* — hapus jadwal\n\n" +
-          "━━━ *CLOUD SYNC* ━━━\n" +
-          "*.gist* — info status Gist sync\n" +
-          "*.sync* — force sync data ke GitHub Gist\n\n" +
-          "💡 Spin text: tulis *{halo|hai|hi} kak* di pesan, bot pilih acak tiap kirim.\n" +
-          "💡 Sticker: kirim foto + caption *.sticker* → bot balas bentuk stiker."
+        "━━━ *NOTIF GRUP (internal)* ━━━\n" +
+        "*.groups* — list grup + JID\n" +
+        "*.addjid <jid> <prefix> <nama>* — pantau grup\n" +
+        "*.add <index> <prefix> <nama>* — pantau via index\n" +
+        "*.del <prefix>* — berhenti pantau\n" +
+        "*.resetgrup yakin* — hapus SEMUA pantauan\n" +
+        "*.monitored* — list grup dipantau\n" +
+        "*.list* — notif belum direspon\n" +
+        "*<kode> done* — tandai selesai (mis: thr0001 done)\n" +
+        "*.reply <kode> <isi>* — balas langsung ke pengirim (via owner)\n" +
+        "*.donesemua* — tandai SEMUA notif selesai\n" +
+        "*.stats [hari]* — statistik notif (default 7)\n" +
+        "*.scan on/off/reset* — deteksi grup baru\n" +
+        "*.kw* / *.kw add <kata>* / *.kw del <kata>* — keyword\n" +
+        "*.ping* — cek bot hidup\n" +
+        "*.sethere* — set hub notif\n\n" +
+        "━━━ *BROADCAST RUTIN GRUP (promosi)* ━━━\n" +
+        "*.rtn grup* — lihat daftar grup target promosi\n" +
+        "*.rtn addgrup <index/jid>* — tambah grup target (bisa koma: 1, 2, 3)\n" +
+        "*.rtn delgrup <index/jid>* — hapus grup dari target\n" +
+        "*.rtn cleargrup* — kosongkan semua target grup\n" +
+        "*.rtn jeda <min> <max>* — jeda per grup dlm detik (default 20 40)\n" +
+        "*.rtn list* — lihat daftar routine harian\n" +
+        "*.rtn add <HH:MM> <pesan>* — tambah routine teks\n" +
+        "*.rtn addimg <HH:MM> <url> <pesan>* — tambah routine + URL gambar\n" +
+        "*(atau kirim foto + caption .rtn add <HH:MM> <pesan>)*\n" +
+        "*.rtn del <id>* — hapus routine harian\n" +
+        "*.rtn toggle <id>* — on/off routine tanpa hapus\n" +
+        "*.rtn test <id>* — tes kirim routine sekarang\n" +
+        "*.rtn stop* — hentikan routine berjalan\n\n" +
+        "━━━ *BROADCAST PERSONAL (sekali pakai)* ━━━\n" +
+        "*.addnomor 628.., 628..* — tambah nomor tujuan\n" +
+        "*.listnomor* — lihat daftar nomor\n" +
+        "*.clearnomor* — kosongkan nomor\n" +
+        "*.pesan <teks>* — set isi pesan/caption\n" +
+        "*.setgambar <url>* — set gambar (atau kirim foto + caption .setgambar)\n" +
+        "*.hapusgambar* — hapus gambar\n" +
+        "*.lihatpesan* — preview pesan\n" +
+        "*.setjeda <min> <max>* — jeda antar pesan (detik)\n" +
+        "*.broadcast* — mulai kirim (perlu konfirmasi)\n" +
+        "*.stopbc* — hentikan broadcast berjalan\n" +
+        "*.jadwalkan YYYY-MM-DD HH:MM* — jadwalkan broadcast (bisa banyak)\n" +
+        "*.jadwal* — lihat daftar jadwal\n" +
+        "*.hapusjadwal <id>* — hapus jadwal\n\n" +
+        "━━━ *CLOUD SYNC* ━━━\n" +
+        "*.gist* — info status Gist sync\n" +
+        "*.sync* — force sync data ke GitHub Gist\n\n" +
+        "💡 Spin text: tulis *{halo|hai|hi} kak* di pesan, bot pilih acak tiap kirim.\n" +
+        "💡 Sticker: kirim foto + caption *.sticker* → bot balas bentuk stiker."
       );
       break;
 
@@ -747,6 +819,7 @@ async function handleCommand(sock, hubJid, text) {
       await reply(
         `🟢 Bot aktif. ${fmtTime()}\n` +
         `Dipantau: ${Object.keys(data.monitored).length} grup | Pending: ${Object.keys(data.pending).length}\n` +
+        `Target Routine: ${data.routineTargets?.length || 0} grup | Routines: ${data.routines?.length || 0} jadwal\n` +
         (GIST_ENABLED
           ? `☁️ Gist sync: ${lastGistSync ? lastGistSync.toLocaleString("id-ID") : "belum sync"}${gistSyncPending ? " (antri...)" : ""}`
           : "⚠️ Gist: tidak aktif (GIST_ID/GIST_TOKEN belum di-set)")
@@ -763,7 +836,7 @@ async function handleCommand(sock, hubJid, text) {
       await pushToGist();
       await reply(
         lastGistSync
-          ? `✅ Sync berhasil!\n📅 Waktu: ${lastGistSync.toLocaleString("id-ID")}\n📦 Data: ${Object.keys(data.monitored).length} grup dipantau, ${settings.keywords.length} keyword`
+          ? `✅ Sync berhasil!\n📅 Waktu: ${lastGistSync.toLocaleString("id-ID")}\n📦 Data: ${Object.keys(data.monitored).length} grup dipantau, ${settings.keywords.length} keyword, ${data.routineTargets?.length || 0} target routine, ${data.routines?.length || 0} routine`
           : "❌ Sync gagal. Cek console log untuk detail."
       );
       break;
@@ -792,6 +865,8 @@ async function handleCommand(sock, hubJid, text) {
         `• ${Object.keys(data.monitored).length} grup dipantau\n` +
         `• ${Object.keys(data.pending).length} notif pending\n` +
         `• ${settings.keywords.length} keyword\n` +
+        `• ${data.routineTargets?.length || 0} grup target routine\n` +
+        `• ${data.routines?.length || 0} routine harian\n` +
         `• Stats ${Object.keys(data.stats?.daily || {}).length} hari\n\n` +
         `_Sync otomatis 30 detik setelah setiap perubahan data._\n` +
         `Ketik *.sync* untuk force sync sekarang.`
@@ -1046,10 +1121,10 @@ async function handleCommand(sock, hubJid, text) {
       const busiestDay = Object.entries(byDay).sort((a, b) => b[1] - a[1])[0];
       await reply(
         `📊 *STATISTIK ${days} HARI*\n\n` +
-          `Total notif: *${total}*\n` +
-          `Hari paling rame: *${busiestDay[0]}* (${busiestDay[1]}x)\n\n` +
-          `🔑 *Keyword teratas:*\n${top(byKw, 5)}\n\n` +
-          `👥 *Grup teratas:*\n${top(byGrp, 5)}`
+        `Total notif: *${total}*\n` +
+        `Hari paling rame: *${busiestDay[0]}* (${busiestDay[1]}x)\n\n` +
+        `🔑 *Keyword teratas:*\n${top(byKw, 5)}\n\n` +
+        `👥 *Grup teratas:*\n${top(byGrp, 5)}`
       );
       break;
     }
@@ -1082,6 +1157,276 @@ async function handleCommand(sock, hubJid, text) {
       } catch (e) {
         await reply(`❌ Gagal kirim ke +${n.number}: ${e.message}`);
       }
+      break;
+    }
+
+    // ========== ROUTINE GROUP BROADCAST ==========
+    case ".rtn": {
+      const sub = (parts[1] || "").toLowerCase();
+
+      if (!sub || sub === "help") {
+        await reply(
+          "📢 *PERINTAH BROADCAST RUTIN GRUP*\n\n" +
+          "━━ *TARGET GRUP* ━━\n" +
+          "*.rtn grup* — lihat daftar grup target promosi\n" +
+          "*.rtn addgrup <index/jid>* — tambah target (bisa koma: 1, 2, 3)\n" +
+          "*.rtn delgrup <index/jid>* — hapus grup dari target\n" +
+          "*.rtn cleargrup* — kosongkan semua target grup\n" +
+          "*.rtn jeda <min> <max>* — atur jeda dlm detik (default 20 40)\n\n" +
+          "━━ *JADWAL & KONTEN ROUTINE* ━━\n" +
+          "*.rtn list* — lihat semua routine harian\n" +
+          "*.rtn add <HH:MM> <pesan>* — tambah routine teks\n" +
+          "*.rtn addimg <HH:MM> <url> <pesan>* — tambah routine + URL gambar\n" +
+          "*(atau kirim foto + caption .rtn add <HH:MM> <pesan>)*\n" +
+          "*.rtn del <id>* — hapus routine harian\n" +
+          "*.rtn toggle <id>* — on/off routine tanpa hapus\n" +
+          "*.rtn test <id>* — tes kirim routine sekarang\n" +
+          "*.rtn stop* — hentikan routine berjalan"
+        );
+        break;
+      }
+
+      if (sub === "grup") {
+        if (!data.routineTargets || !data.routineTargets.length) {
+          await reply("Daftar target grup masih kosong.\nJalankan *.groups* lalu *.rtn addgrup <index>*");
+          break;
+        }
+        let out = `👥 *TARGET GRUP PROMOSI (${data.routineTargets.length}):*\n\n`;
+        data.routineTargets.forEach((g, i) => {
+          const name = typeof g === "object" ? g.name : g;
+          const jid = typeof g === "object" ? g.jid : g;
+          out += `${i + 1}. ${name}\n   ${jid}\n`;
+        });
+        out += `\n⏱️ Jeda per grup: ${data.routineDelayMin || 20}-${data.routineDelayMax || 40} detik`;
+        await reply(out);
+        break;
+      }
+
+      if (sub === "addgrup") {
+        const rawArg = parts.slice(2).join(" ").trim();
+        if (!rawArg) {
+          await reply("Format: *.rtn addgrup <index atau JID>*\nContoh: .rtn addgrup 1, 2, 4\natau .rtn addgrup 120363...@g.us\n\n(Ketik *.groups* dulu untuk lihat daftar nomor index)");
+          break;
+        }
+        if (!data.routineTargets) data.routineTargets = [];
+        const tokens = rawArg.split(/[\s,;]+/).filter(Boolean);
+        let added = 0, dup = 0, invalid = 0;
+
+        for (const t of tokens) {
+          let gjid = null, gname = null;
+          if (t.endsWith("@g.us")) {
+            gjid = t;
+            gname = data.monitored?.[gjid]?.name || gjid;
+            try {
+              if (gname === gjid) {
+                const md = await sock.groupMetadata(gjid);
+                gname = md.subject || gjid;
+              }
+            } catch (e) {}
+          } else {
+            const idx = parseInt(t, 10) - 1;
+            if (data._lastGroupList && !isNaN(idx) && data._lastGroupList[idx]) {
+              gjid = data._lastGroupList[idx];
+              gname = data.monitored?.[gjid]?.name || gjid;
+              try {
+                if (gname === gjid) {
+                  const md = await sock.groupMetadata(gjid);
+                  gname = md.subject || gjid;
+                }
+              } catch (e) {}
+            } else {
+              invalid++;
+              continue;
+            }
+          }
+
+          if (gjid) {
+            const exists = data.routineTargets.some((x) => (typeof x === "string" ? x === gjid : x.jid === gjid));
+            if (exists) {
+              dup++;
+            } else {
+              data.routineTargets.push({ jid: gjid, name: gname });
+              added++;
+            }
+          }
+        }
+        saveData();
+        await reply(`✅ +${added} grup target ditambahkan (Total: ${data.routineTargets.length})` + (dup ? `\n↩️ ${dup} duplikat dilewati` : "") + (invalid ? `\n⚠️ ${invalid} index/JID tidak valid (jalankan .groups dulu)` : ""));
+        break;
+      }
+
+      if (sub === "delgrup") {
+        const rawArg = parts[2];
+        if (!rawArg || !data.routineTargets?.length) {
+          await reply("Format: *.rtn delgrup <index target atau JID>*\nCek *.rtn grup* untuk lihat daftar.");
+          break;
+        }
+        const before = data.routineTargets.length;
+        if (rawArg.endsWith("@g.us")) {
+          data.routineTargets = data.routineTargets.filter((x) => (typeof x === "string" ? x !== rawArg : x.jid !== rawArg));
+        } else {
+          const idx = parseInt(rawArg, 10) - 1;
+          if (!isNaN(idx) && idx >= 0 && idx < data.routineTargets.length) {
+            data.routineTargets.splice(idx, 1);
+          }
+        }
+        if (data.routineTargets.length !== before) {
+          saveData();
+          await reply(`🗑️ Grup target berhasil dihapus. Sisa: ${data.routineTargets.length} grup.`);
+        } else {
+          await reply("Grup tidak ditemukan dalam daftar target. Cek *.rtn grup*");
+        }
+        break;
+      }
+
+      if (sub === "cleargrup") {
+        data.routineTargets = [];
+        saveData();
+        await reply("🗑️ Semua grup target promosi telah dikosongkan.");
+        break;
+      }
+
+      if (sub === "jeda") {
+        const mn = parseInt(parts[2], 10);
+        const mx = parseInt(parts[3], 10);
+        if (isNaN(mn) || isNaN(mx) || mn < 5 || mx < mn) {
+          await reply("Format: *.rtn jeda <min> <max>* (dalam detik)\nContoh: .rtn jeda 20 40\nMinimal 5 detik, max ≥ min.");
+          break;
+        }
+        data.routineDelayMin = mn;
+        data.routineDelayMax = mx;
+        saveData();
+        await reply(`✅ Jeda antar grup routine diatur: *${mn}-${mx} detik*.`);
+        break;
+      }
+
+      if (sub === "list") {
+        if (!data.routines || !data.routines.length) {
+          await reply("Belum ada jadwal routine harian.\nBuat dengan: *.rtn add <HH:MM> <pesan>*");
+          break;
+        }
+        const sorted = [...data.routines].sort((a, b) => a.time.localeCompare(b.time));
+        let out = `🗓️ *DAFTAR ROUTINE HARIAN (${sorted.length}):*\n\n`;
+        sorted.forEach((r) => {
+          const status = r.enabled !== false ? "🟢 Aktif" : "🔴 Nonaktif";
+          const img = r.image ? (/^https?:\/\//i.test(r.image) ? "🖼️ URL Gambar" : "🖼️ Foto Tersimpan") : "📝 Teks Saja";
+          out += `📌 *${r.id}* — ⏰ *${r.time}* WIB [${status}]\n`;
+          out += `   ${img}\n`;
+          out += `   💬 ${(r.text || "(gambar saja)").slice(0, 60)}${(r.text || "").length > 60 ? "..." : ""}\n`;
+          out += `   📅 Terakhir jalan: ${r.lastRunDate || "belum pernah"}\n\n`;
+        });
+        out += `👥 Target: ${data.routineTargets?.length || 0} grup | ⏱️ Jeda: ${data.routineDelayMin || 20}-${data.routineDelayMax || 40}s\n\n`;
+        out += `Opsi: *.rtn toggle <id>* | *.rtn test <id>* | *.rtn del <id>*`;
+        await reply(out);
+        break;
+      }
+
+      if (sub === "add") {
+        const timeStr = parts[2];
+        const textStr = parts.slice(3).join(" ").trim();
+        if (!timeStr || !/^\d{1,2}:\d{2}$/.test(timeStr)) {
+          await reply("Format: *.rtn add <HH:MM> <isi pesan>*\nContoh: .rtn add 12:00 {Siang kak|Halo}! Ready akun netflix...\n\n_Bisa juga kirim foto dengan caption .rtn add <HH:MM> <pesan>_");
+          break;
+        }
+        const [h, m] = timeStr.split(":");
+        const padTime = `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+        data.routineSeq = (data.routineSeq || 0) + 1;
+        const id = "rtn" + data.routineSeq;
+        if (!data.routines) data.routines = [];
+        data.routines.push({
+          id,
+          time: padTime,
+          text: textStr,
+          image: null,
+          enabled: true,
+          lastRunDate: null,
+        });
+        saveData();
+        await reply(`✅ Routine *${id}* dibuat!\n⏰ Jam: *${padTime}* WIB setiap hari\n💬 Pesan:\n${textStr || "(kosong)"}\n\nTarget saat ini: ${data.routineTargets?.length || 0} grup.`);
+        break;
+      }
+
+      if (sub === "addimg") {
+        const timeStr = parts[2];
+        const urlStr = parts[3];
+        const textStr = parts.slice(4).join(" ").trim();
+        if (!timeStr || !/^\d{1,2}:\d{2}$/.test(timeStr) || !urlStr || !/^https?:\/\//i.test(urlStr)) {
+          await reply("Format: *.rtn addimg <HH:MM> <URL_GAMBAR> <isi pesan>*\nContoh: .rtn addimg 12:00 https://i.imgur.com/xyz.jpg Promo siang kak");
+          break;
+        }
+        const [h, m] = timeStr.split(":");
+        const padTime = `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+        data.routineSeq = (data.routineSeq || 0) + 1;
+        const id = "rtn" + data.routineSeq;
+        if (!data.routines) data.routines = [];
+        data.routines.push({
+          id,
+          time: padTime,
+          text: textStr,
+          image: urlStr,
+          enabled: true,
+          lastRunDate: null,
+        });
+        saveData();
+        await reply(`✅ Routine *${id}* (+URL Gambar) dibuat!\n⏰ Jam: *${padTime}* WIB setiap hari\n🖼️ Gambar: ${urlStr}\n💬 Pesan:\n${textStr || "(hanya gambar)"}\n\nTarget: ${data.routineTargets?.length || 0} grup.`);
+        break;
+      }
+
+      if (sub === "del") {
+        const id = (parts[2] || "").toLowerCase();
+        if (!id || !data.routines?.length) {
+          await reply("Format: *.rtn del <id>*\nContoh: .rtn del rtn1\nCek *.rtn list*");
+          break;
+        }
+        const target = data.routines.find((r) => r.id.toLowerCase() === id);
+        if (!target) {
+          await reply(`Routine *${id}* tidak ditemukan. Cek *.rtn list*`);
+          break;
+        }
+        if (target.image && !/^https?:\/\//i.test(target.image) && fs.existsSync(target.image)) {
+          try { fs.unlinkSync(target.image); } catch (e) {}
+        }
+        data.routines = data.routines.filter((r) => r.id.toLowerCase() !== id);
+        saveData();
+        await reply(`🗑️ Routine *${id}* dihapus.`);
+        break;
+      }
+
+      if (sub === "toggle") {
+        const id = (parts[2] || "").toLowerCase();
+        const r = data.routines?.find((x) => x.id.toLowerCase() === id);
+        if (!r) {
+          await reply(`Routine *${id}* tidak ditemukan. Cek *.rtn list*`);
+          break;
+        }
+        r.enabled = r.enabled === false ? true : false;
+        saveData();
+        await reply(`Routine *${id}* (${r.time}) sekarang: *${r.enabled ? "🟢 AKTIF" : "🔴 NONAKTIF"}*`);
+        break;
+      }
+
+      if (sub === "test") {
+        const id = (parts[2] || "").toLowerCase();
+        const r = data.routines?.find((x) => x.id.toLowerCase() === id);
+        if (!r) {
+          await reply(`Routine *${id}* tidak ditemukan. Cek *.rtn list*`);
+          break;
+        }
+        await runRoutineBroadcast(sock, hubJid, r, true);
+        break;
+      }
+
+      if (sub === "stop") {
+        if (!rtnRunning) {
+          await reply("Tidak ada broadcast routine yang sedang berjalan.");
+        } else {
+          rtnStop = true;
+          await reply("🛑 Menghentikan broadcast routine setelah grup saat ini...");
+        }
+        break;
+      }
+
+      await reply("Perintah *.rtn* tidak dikenal. Ketik *.rtn help* untuk bantuan.");
       break;
     }
 
@@ -1142,19 +1487,116 @@ async function runBroadcast(sock, hubJid, payload, label = "") {
   await reply(`✅ *Broadcast${label ? ` (${label})` : ""} selesai*\nTerkirim: ${ok} | Dilewati: ${skip} | Gagal: ${fail}`);
 }
 
-// ---------- Scheduler: cek jadwal tiap 30 detik ----------
+// ---------- Jalankan broadcast routine ke grup ----------
+async function runRoutineBroadcast(sock, hubJid, routine, isTest = false) {
+  if (rtnRunning) {
+    if (hubJid) await sock.sendMessage(hubJid, { text: "⏳ Ada broadcast routine lain yang sedang berjalan." });
+    return;
+  }
+  if (!data.routineTargets || !data.routineTargets.length) {
+    if (hubJid) {
+      await sock.sendMessage(hubJid, {
+        text: `⚠️ Routine *${routine.id}* (${routine.time}) waktunya jalan, tapi daftar grup target masih kosong! Tambahkan grup dengan *.rtn addgrup*.`,
+      });
+    }
+    return;
+  }
+
+  rtnRunning = true;
+  rtnStop = false;
+  const reply = (t) => (hubJid ? sock.sendMessage(hubJid, { text: t }) : null);
+  const targets = [...data.routineTargets];
+  const dMin = data.routineDelayMin ?? 20;
+  const dMax = data.routineDelayMax ?? 40;
+  let ok = 0, fail = 0;
+
+  await reply(
+    `📢 *ROUTINE BROADCAST ${isTest ? "(TEST)" : "DIMULAI"}*\n\n` +
+    `🆔 Routine: *${routine.id}* (Jam ${routine.time} WIB)\n` +
+    `👥 Target: ${targets.length} grup\n` +
+    `⏱️ Jeda: ${dMin}-${dMax} detik per grup\n` +
+    `🖼️ Gambar: ${routine.image ? "ada" : "tidak"}\n\n` +
+    `💬 Pesan:\n${routine.text || "(gambar saja)"}`
+  );
+
+  for (let i = 0; i < targets.length; i++) {
+    if (rtnStop) {
+      await reply(`🛑 Routine *${routine.id}* dihentikan di grup ke-${i}. Terkirim: ${ok}`);
+      break;
+    }
+
+    const grp = targets[i];
+    const targetJid = typeof grp === "string" ? grp : grp.jid;
+    const grpName = typeof grp === "object" && grp.name ? grp.name : targetJid;
+
+    try {
+      const msgText = spin(routine.text || "");
+      if (routine.image) {
+        if (/^https?:\/\//i.test(routine.image)) {
+          await sock.sendMessage(targetJid, { image: { url: routine.image }, caption: msgText });
+        } else if (fs.existsSync(routine.image)) {
+          const buf = fs.readFileSync(routine.image);
+          await sock.sendMessage(targetJid, { image: buf, caption: msgText });
+        } else {
+          await sock.sendMessage(targetJid, { text: msgText });
+        }
+      } else {
+        await sock.sendMessage(targetJid, { text: msgText });
+      }
+      ok++;
+      console.log(`[ROUTINE][${routine.id}] Terkirim ke: ${grpName} (${ok}/${targets.length})`);
+    } catch (e) {
+      fail++;
+      console.log(`[ROUTINE][${routine.id}] Gagal ke ${grpName}: ${e.message}`);
+    }
+
+    if (i < targets.length - 1 && !rtnStop) {
+      await sleep(randInt(dMin, dMax) * 1000);
+    }
+  }
+
+  rtnRunning = false;
+  await reply(
+    `✅ *ROUTINE ${routine.id} ${isTest ? "(TEST) " : ""}SELESAI*\n` +
+    `📊 Hasil: ${ok} terkirim, ${fail} gagal dari ${targets.length} grup target.`
+  );
+}
+
+// ---------- Scheduler: cek jadwal one-shot & routine harian tiap 30 detik ----------
 function startScheduler() {
   setInterval(async () => {
-    if (bcRunning || !sockRef || !data.hubJid) return;
-    if (!data.schedules || !data.schedules.length) return;
-    const now = Date.now();
-    const due = data.schedules.find((j) => j.runAt <= now);
-    if (!due) return;
-    // angkat job ini dari antrian
-    data.schedules = data.schedules.filter((j) => j.id !== due.id);
-    saveData();
-    console.log(`[JADWAL] menjalankan ${due.id}`);
-    await runBroadcast(sockRef, data.hubJid, due, due.id);
+    if (!sockRef || !data.hubJid) return;
+
+    // 1. One-shot schedule broadcast
+    if (!bcRunning && data.schedules && data.schedules.length) {
+      const now = Date.now();
+      const due = data.schedules.find((j) => j.runAt <= now);
+      if (due) {
+        data.schedules = data.schedules.filter((j) => j.id !== due.id);
+        saveData();
+        console.log(`[JADWAL] menjalankan ${due.id}`);
+        await runBroadcast(sockRef, data.hubJid, due, due.id);
+      }
+    }
+
+    // 2. Daily Routine broadcast ke grup target
+    if (!rtnRunning && data.routines && data.routines.length && data.routineTargets && data.routineTargets.length) {
+      const now = new Date();
+      const pad = (n) => String(n).padStart(2, "0");
+      const currentTime = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
+      const currentDate = dateKey(now);
+
+      const dueRoutine = data.routines.find(
+        (r) => r.enabled !== false && r.time === currentTime && r.lastRunDate !== currentDate
+      );
+
+      if (dueRoutine) {
+        dueRoutine.lastRunDate = currentDate;
+        saveData();
+        console.log(`[ROUTINE] Menjalankan routine harian ${dueRoutine.id} (${dueRoutine.time})`);
+        await runRoutineBroadcast(sockRef, data.hubJid, dueRoutine, false);
+      }
+    }
   }, 30000);
 }
 
