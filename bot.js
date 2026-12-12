@@ -20,9 +20,23 @@ const fs = require("fs");
 const path = require("path");
 const https = require("https");
 
-// Anti-crash: jangan biarkan error kecil matiin bot
-process.on("uncaughtException", (e) => console.log("⚠️ uncaughtException:", e.message));
-process.on("unhandledRejection", (e) => console.log("⚠️ unhandledRejection:", e?.message || e));
+// Anti-crash & clean shutdown: flush data sebelum keluar agar PM2 restart bersih
+process.on("uncaughtException", (e) => {
+  console.error("⚠️ uncaughtException:", e);
+  flushDataSync();
+  process.exit(1);
+});
+process.on("unhandledRejection", (e) => {
+  console.log("⚠️ unhandledRejection:", e?.message || e);
+});
+process.on("SIGINT", () => {
+  flushDataSync();
+  process.exit(0);
+});
+process.on("SIGTERM", () => {
+  flushDataSync();
+  process.exit(0);
+});
 
 // ---------- File paths ----------
 const SETTINGS_PATH = path.join(__dirname, "settings.json");
@@ -181,6 +195,14 @@ let rtnRunning = false;
 let rtnStop = false;
 let sockRef = null; // referensi socket aktif untuk scheduler
 let schedulerStarted = false;
+let gistLoadedOnBoot = false;
+let cachedWaVersion = null;
+let reconnectTimer = null;
+let reconnectAttempts = 0;
+let isStarting = false;
+let saveDataTimer = null;
+let saveDataDirty = false;
+
 if (fs.existsSync(DATA_PATH)) {
   try {
     data = { ...data, ...JSON.parse(fs.readFileSync(DATA_PATH, "utf8")) };
@@ -188,12 +210,43 @@ if (fs.existsSync(DATA_PATH)) {
     console.log("data.json rusak, pakai default.");
   }
 }
+
+function flushDataSync() {
+  if (saveDataTimer) {
+    clearTimeout(saveDataTimer);
+    saveDataTimer = null;
+  }
+  if (!saveDataDirty) return;
+  try {
+    fs.writeFileSync(DATA_PATH, JSON.stringify(data));
+    saveDataDirty = false;
+  } catch (e) {
+    console.log("⚠️ Gagal flush data.json:", e.message);
+  }
+}
+
+async function writeDataAsync() {
+  saveDataTimer = null;
+  if (!saveDataDirty) return;
+  saveDataDirty = false;
+  try {
+    await fs.promises.writeFile(DATA_PATH, JSON.stringify(data));
+  } catch (e) {
+    saveDataDirty = true;
+    console.log("⚠️ Gagal tulis data.json:", e.message);
+  }
+}
+
 function saveData() {
-  fs.writeFileSync(DATA_PATH, JSON.stringify(data, null, 2));
+  saveDataDirty = true;
+  if (!saveDataTimer) {
+    saveDataTimer = setTimeout(writeDataAsync, 1500);
+  }
   scheduleGistSync(); // <-- sync ke Gist (debounced 30 detik)
 }
 // juga sync settings saat keyword berubah
 function saveSettings() {
+  compileKeywords();
   fs.writeFileSync(SETTINGS_PATH, JSON.stringify(settings, null, 2));
   scheduleGistSync();
 }
@@ -219,20 +272,27 @@ function getText(msg) {
     ""
   );
 }
-// Cocokkan keyword sebagai kata utuh.
-// - Keyword 1 kata (mis. "cv")  -> kata itu harus muncul utuh.
-// - Keyword multi-kata (mis. "surat sakit") -> SEMUA katanya harus ada di pesan,
-//   tapi TIDAK harus berurutan/nempel. "butuh surat untuk sakit" -> cocok.
-function wordPresent(lower, word) {
-  const esc = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`(^|[^a-z0-9])${esc}([^a-z0-9]|$)`, "i").test(lower);
+// Pre-compile regex keyword agar tidak membuat RegExp berulang di setiap pesan masuk
+let compiledKeywords = [];
+function compileKeywords() {
+  compiledKeywords = (settings.keywords || [])
+    .map((k) => {
+      const words = k.toLowerCase().trim().split(/\s+/).filter(Boolean);
+      if (!words.length) return null;
+      const regexes = words.map((w) => {
+        const esc = w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        return new RegExp(`(^|[^a-z0-9])${esc}([^a-z0-9]|$)`, "i");
+      });
+      return { keyword: k, regexes };
+    })
+    .filter(Boolean);
 }
+compileKeywords();
+
 function matchKeyword(text) {
   const lower = text.toLowerCase();
-  for (const k of settings.keywords) {
-    const words = k.toLowerCase().trim().split(/\s+/).filter(Boolean);
-    if (!words.length) continue;
-    if (words.every((w) => wordPresent(lower, w))) return k;
+  for (const item of compiledKeywords) {
+    if (item.regexes.every((re) => re.test(lower))) return item.keyword;
   }
   return null;
 }
@@ -294,78 +354,123 @@ function pruneOld() {
 }
 
 // ---------- Main ----------
+function scheduleReconnect() {
+  if (reconnectTimer) return;
+  reconnectAttempts++;
+  const delayMs = Math.min(5000 * Math.pow(2, reconnectAttempts - 1), 60000);
+  console.log(`🔄 Mencoba reconnect #${reconnectAttempts} dalam ${delayMs / 1000} detik...`);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    start();
+  }, delayMs);
+}
+
 async function start() {
-  // ---- Load data dari Gist (kalau GIST_ENABLED), fallback ke lokal ----
-  if (GIST_ENABLED) {
-    const gistResult = await loadFromGist();
-    if (gistResult) {
-      if (gistResult.loadedData) {
-        data = { ...data, ...gistResult.loadedData };
-        // simpan ke lokal agar fallback juga up-to-date
-        fs.writeFileSync(DATA_PATH, JSON.stringify(data, null, 2));
+  if (isStarting) return;
+  isStarting = true;
+  try {
+    // ---- Load data dari Gist hanya saat boot awal, fallback ke lokal ----
+    if (GIST_ENABLED && !gistLoadedOnBoot) {
+      gistLoadedOnBoot = true;
+      const gistResult = await loadFromGist();
+      if (gistResult) {
+        if (gistResult.loadedData) {
+          data = { ...data, ...gistResult.loadedData };
+          fs.writeFileSync(DATA_PATH, JSON.stringify(data));
+        }
+        if (gistResult.loadedSettings) {
+          Object.assign(settings, gistResult.loadedSettings);
+          compileKeywords();
+          fs.writeFileSync(SETTINGS_PATH, JSON.stringify(settings, null, 2));
+        }
       }
-      if (gistResult.loadedSettings) {
-        // merge: pertahankan ownerNumber dari lokal jika tidak ada di Gist
-        Object.assign(settings, gistResult.loadedSettings);
-        fs.writeFileSync(SETTINGS_PATH, JSON.stringify(settings, null, 2));
-      }
+    } else if (!GIST_ENABLED && !gistLoadedOnBoot) {
+      gistLoadedOnBoot = true;
+      console.log("[GIST] GIST_ID / GIST_TOKEN tidak di-set. Data hanya tersimpan lokal.");
     }
-  } else {
-    console.log("[GIST] GIST_ID / GIST_TOKEN tidak di-set. Data hanya tersimpan lokal.");
-  }
 
-  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-  const { version } = await fetchLatestBaileysVersion();
-
-  const sock = makeWASocket({
-    version,
-    auth: state,
-    logger: pino({ level: "silent" }),
-    printQRInTerminal: false,
-  });
-
-  sock.ev.on("creds.update", saveCreds);
-  sockRef = sock;
-
-  sock.ev.on("connection.update", (update) => {
-    const { connection, lastDisconnect, qr } = update;
-    if (qr) {
-      console.log("\n=== SCAN QR INI PAKAI WA BISNIS ===\n");
-      qrcode.generate(qr, { small: true });
+    // Bersihkan socket lama sebelum membuat koneksi baru (cegah memory/listener leak)
+    if (sockRef) {
+      try { sockRef.ev.removeAllListeners(); } catch {}
+      try { sockRef.end(); } catch {}
+      sockRef = null;
     }
-    if (connection === "open") {
-      console.log("\n✅ BOT TERHUBUNG! Siap memantau.\n");
-      sockRef = sock;
-      if (!schedulerStarted) {
-        schedulerStarted = true;
-        startScheduler();
-        pruneOld(); // bersihkan data lama saat start
-        setInterval(pruneOld, 3600000); // tiap 1 jam
-        console.log("⏰ Scheduler jadwal broadcast aktif.\n");
-      }
-      if (!data.hubJid) {
-        console.log("👉 Buka grup 'Notif BOT', lalu kirim  .sethere  dari nomor pribadi.\n");
-      }
-    }
-    if (connection === "close") {
-      const code = lastDisconnect?.error?.output?.statusCode;
-      const reconnect = code !== DisconnectReason.loggedOut;
-      console.log("Koneksi putus. Reconnect:", reconnect);
-      if (reconnect) start();
-      else console.log("Logout. Hapus folder 'auth' lalu jalankan ulang untuk scan QR baru.");
-    }
-  });
 
-  sock.ev.on("messages.upsert", async ({ messages, type }) => {
-    if (type !== "notify") return;
-    for (const msg of messages) {
+    const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+    if (!cachedWaVersion) {
       try {
-        await handleMessage(sock, msg);
+        const res = await fetchLatestBaileysVersion();
+        cachedWaVersion = res.version;
       } catch (e) {
-        console.log("Error handle pesan:", e.message);
+        console.log("⚠️ Gagal fetch versi Baileys, pakai default:", e.message);
       }
     }
-  });
+
+    const sock = makeWASocket({
+      ...(cachedWaVersion ? { version: cachedWaVersion } : {}),
+      auth: state,
+      logger: pino({ level: "silent" }),
+      printQRInTerminal: false,
+    });
+
+    sock.ev.on("creds.update", saveCreds);
+    sockRef = sock;
+
+    sock.ev.on("connection.update", (update) => {
+      const { connection, lastDisconnect, qr } = update;
+      if (qr) {
+        console.log("\n=== SCAN QR INI PAKAI WA BISNIS ===\n");
+        qrcode.generate(qr, { small: true });
+      }
+      if (connection === "open") {
+        reconnectAttempts = 0;
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        console.log("\n✅ BOT TERHUBUNG! Siap memantau.\n");
+        sockRef = sock;
+        if (!schedulerStarted) {
+          schedulerStarted = true;
+          startScheduler();
+          pruneOld(); // bersihkan data lama saat start
+          setInterval(pruneOld, 3600000); // tiap 1 jam
+          console.log("⏰ Scheduler jadwal broadcast aktif.\n");
+        }
+        if (!data.hubJid) {
+          console.log("👉 Buka grup 'Notif BOT', lalu kirim  .sethere  dari nomor pribadi.\n");
+        }
+      }
+      if (connection === "close") {
+        const code = lastDisconnect?.error?.output?.statusCode;
+        const reconnect = code !== DisconnectReason.loggedOut;
+        console.log(`Koneksi putus (code=${code || "unknown"}). Reconnect: ${reconnect}`);
+        if (reconnect) {
+          scheduleReconnect();
+        } else {
+          console.log("Logout. Hapus folder 'sesi_baru' lalu jalankan ulang untuk scan QR baru.");
+          flushDataSync();
+          process.exit(1);
+        }
+      }
+    });
+
+    sock.ev.on("messages.upsert", async ({ messages, type }) => {
+      if (type !== "notify") return;
+      for (const msg of messages) {
+        try {
+          await handleMessage(sock, msg);
+        } catch (e) {
+          console.log("Error handle pesan:", e.message);
+        }
+      }
+    });
+  } catch (e) {
+    console.log("❌ Error saat start():", e.message);
+    scheduleReconnect();
+  } finally {
+    isStarting = false;
+  }
 }
 
 // ---------- Pesan masuk ----------
@@ -482,6 +587,7 @@ async function handleMessage(sock, msg) {
         let sharp;
         try {
           sharp = require("sharp");
+          sharp.cache(false);
         } catch (e) {
           await sock.sendMessage(jid, { text: "❌ Modul 'sharp' belum terinstall. Jalankan: npm install sharp" });
           return;
@@ -553,7 +659,7 @@ async function fireNotif(sock, jid, sender, text, hit, srcMsg) {
     groupName: grp.name,
     number: senderNum,
     senderJid: sender, // JID asli (buat .reply, tahan @lid)
-    quoted: srcMsg ? { key: srcMsg.key, message: srcMsg.message } : null, // buat reply quote di grup
+    quoted: srcMsg ? { key: srcMsg.key, message: { conversation: text } } : null, // quote ringkas (hemat RAM/disk)
     message: text,
     time: fmtTime(),
     ts: Date.now(),
