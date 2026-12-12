@@ -22,5 +22,20 @@
     "blogger",
     "wordpress",
     "claude"
+  ],
+  "ignoreKeywords": [
+    "open jasa",
+    "open joki",
+    "open order",
+    "terima jasa",
+    "ready",
+    "wts",
+    "jual",
+    "pricelist",
+    "price list",
+    "katalog",
+    "testimoni",
+    "slot",
+    "garansi"
   ]
 }

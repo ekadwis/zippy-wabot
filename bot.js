@@ -185,6 +185,9 @@ let data = {
   routineSeq: 0, // counter id routine
   routineDelayMin: 20, // jeda min antar grup (detik)
   routineDelayMax: 40, // jeda max antar grup (detik)
+  reminderEnabled: true, // pengingat otomatis lead pending > 30 menit
+  lastReminderTs: 0, // timestamp reminder terakhir
+  lastDailySummaryDate: null, // tanggal rekap harian terakhir ("YYYY-MM-DD")
   stats: { log: [], daily: {} }, // log notif + agregat harian
 };
 
@@ -272,10 +275,12 @@ function getText(msg) {
     ""
   );
 }
-// Pre-compile regex keyword agar tidak membuat RegExp berulang di setiap pesan masuk
+// Pre-compile regex keyword & ignoreKeywords agar tidak membuat RegExp berulang di setiap pesan masuk
 let compiledKeywords = [];
-function compileKeywords() {
-  compiledKeywords = (settings.keywords || [])
+let compiledIgnoreKeywords = [];
+
+function compileWordList(list) {
+  return (list || [])
     .map((k) => {
       const words = k.toLowerCase().trim().split(/\s+/).filter(Boolean);
       if (!words.length) return null;
@@ -287,14 +292,44 @@ function compileKeywords() {
     })
     .filter(Boolean);
 }
+
+function compileKeywords() {
+  compiledKeywords = compileWordList(settings.keywords);
+  compiledIgnoreKeywords = compileWordList(settings.ignoreKeywords);
+}
 compileKeywords();
 
-function matchKeyword(text) {
+function matchCompiled(compiledList, text) {
   const lower = text.toLowerCase();
-  for (const item of compiledKeywords) {
+  for (const item of compiledList) {
     if (item.regexes.every((re) => re.test(lower))) return item.keyword;
   }
   return null;
+}
+
+function matchKeyword(text) {
+  return matchCompiled(compiledKeywords, text);
+}
+
+function matchIgnoreKeyword(text) {
+  return matchCompiled(compiledIgnoreKeywords, text);
+}
+
+// Anti-spam / deduplikasi: cegah pesan sama persis dari pengirim yang sama masuk berulang kali dalam 15 menit
+const DEDUP_WINDOW_MS = 15 * 60 * 1000;
+const recentHits = new Map();
+
+function isDuplicateLead(sender, text) {
+  const now = Date.now();
+  for (const [k, ts] of recentHits.entries()) {
+    if (now - ts > DEDUP_WINDOW_MS) recentHits.delete(k);
+  }
+  const senderKey = digits(sender) || sender;
+  const normText = text.toLowerCase().replace(/\s+/g, " ").trim();
+  const key = `${senderKey}|${normText}`;
+  if (recentHits.has(key)) return true;
+  recentHits.set(key, now);
+  return false;
 }
 function fmtTime(d = new Date()) {
   const pad = (n) => String(n).padStart(2, "0");
@@ -379,7 +414,11 @@ async function start() {
           fs.writeFileSync(DATA_PATH, JSON.stringify(data));
         }
         if (gistResult.loadedSettings) {
+          const localIgnore = settings.ignoreKeywords;
           Object.assign(settings, gistResult.loadedSettings);
+          if (!Array.isArray(settings.ignoreKeywords) && Array.isArray(localIgnore)) {
+            settings.ignoreKeywords = localIgnore;
+          }
           compileKeywords();
           fs.writeFileSync(SETTINGS_PATH, JSON.stringify(settings, null, 2));
         }
@@ -613,9 +652,18 @@ async function handleMessage(sock, msg) {
   // ===== DETEKSI KEYWORD di grup yang dipantau =====
   if (data.monitored[jid] && jid !== data.hubJid) {
     const hit = matchKeyword(text);
-    console.log(`[CHECK] match=${hit || "(tidak ada)"}`);
     if (hit) {
-      await fireNotif(sock, jid, sender, text, hit, msg);
+      const ignored = matchIgnoreKeyword(text);
+      if (ignored) {
+        console.log(`[CHECK] match=${hit} -> diabaikan oleh blacklist="${ignored}"`);
+      } else if (isDuplicateLead(sender, text)) {
+        console.log(`[CHECK] match=${hit} -> diabaikan (duplikat pesan sama <15 menit)`);
+      } else {
+        console.log(`[CHECK] match=${hit}`);
+        await fireNotif(sock, jid, sender, text, hit, msg);
+      }
+    } else {
+      console.log("[CHECK] match=(tidak ada)");
     }
   }
 
@@ -727,6 +775,8 @@ async function handleCommand(sock, hubJid, text) {
         "*.stats [hari]* — statistik notif (default 7)\n" +
         "*.scan on/off/reset* — deteksi grup baru\n" +
         "*.kw* / *.kw add <kata>* / *.kw del <kata>* — keyword\n" +
+        "*.kw ignore* / *.kw ignore add/del <kata>* — kata blacklist\n" +
+        "*.reminder on/off* — pengingat lead pending (>30 mnt)\n" +
         "*.ping* — cek bot hidup\n" +
         "*.sethere* — set hub notif\n\n" +
         "━━━ *BROADCAST RUTIN GRUP (promosi)* ━━━\n" +
@@ -869,7 +919,11 @@ async function handleCommand(sock, hubJid, text) {
     case ".kw": {
       const sub = (parts[1] || "").toLowerCase();
       if (!sub) {
-        await reply("*KEYWORD:*\n" + settings.keywords.map((k) => `• ${k}`).join("\n"));
+        await reply(
+          "*KEYWORD:*\n" +
+          (settings.keywords || []).map((k) => `• ${k}`).join("\n") +
+          `\n\n🚫 *BLACKLIST (${(settings.ignoreKeywords || []).length}):* cek dengan *.kw ignore*`
+        );
       } else if (sub === "add") {
         const word = parts.slice(2).join(" ").toLowerCase();
         if (word && !settings.keywords.includes(word)) {
@@ -885,6 +939,48 @@ async function handleCommand(sock, hubJid, text) {
           saveSettings();
           await reply(`🗑️ Keyword dihapus: "${word}"`);
         } else await reply("Keyword gak ketemu.");
+      } else if (sub === "ignore") {
+        if (!Array.isArray(settings.ignoreKeywords)) settings.ignoreKeywords = [];
+        const act = (parts[2] || "").toLowerCase();
+        if (!act) {
+          const list = settings.ignoreKeywords.length
+            ? settings.ignoreKeywords.map((k) => `• ${k}`).join("\n")
+            : "(kosong)";
+          await reply(`🚫 *BLACKLIST KATA (${settings.ignoreKeywords.length}):*\n${list}\n\nTambah: *.kw ignore add <kata>*\nHapus: *.kw ignore del <kata>*`);
+        } else if (act === "add") {
+          const word = parts.slice(3).join(" ").toLowerCase();
+          if (word && !settings.ignoreKeywords.includes(word)) {
+            settings.ignoreKeywords.push(word);
+            saveSettings();
+            await reply(`✅ Kata blacklist ditambah: "${word}"`);
+          } else await reply("Kata kosong / sudah ada di blacklist.");
+        } else if (act === "del") {
+          const word = parts.slice(3).join(" ").toLowerCase();
+          const i = settings.ignoreKeywords.indexOf(word);
+          if (i >= 0) {
+            settings.ignoreKeywords.splice(i, 1);
+            saveSettings();
+            await reply(`🗑️ Kata blacklist dihapus: "${word}"`);
+          } else await reply("Kata gak ketemu di blacklist.");
+        } else {
+          await reply("Format: *.kw ignore* | *.kw ignore add <kata>* | *.kw ignore del <kata>*");
+        }
+      }
+      break;
+    }
+
+    case ".reminder": {
+      const sub = (parts[1] || "").toLowerCase();
+      if (sub === "on") {
+        data.reminderEnabled = true;
+        saveData();
+        await reply("⏰ Auto-reminder lead pending (>30 menit): *ON*");
+      } else if (sub === "off") {
+        data.reminderEnabled = false;
+        saveData();
+        await reply("🔕 Auto-reminder lead pending: *OFF*");
+      } else {
+        await reply(`Status auto-reminder: *${data.reminderEnabled !== false ? "ON" : "OFF"}*\nPakai: *.reminder on* | *.reminder off*`);
       }
       break;
     }
@@ -1617,6 +1713,7 @@ async function runRoutineBroadcast(sock, hubJid, routine, isTest = false) {
   const dMin = data.routineDelayMin ?? 20;
   const dMax = data.routineDelayMax ?? 40;
   let ok = 0, fail = 0;
+  const failedGroups = [];
 
   await reply(
     `📢 *ROUTINE BROADCAST ${isTest ? "(TEST)" : "DIMULAI"}*\n\n` +
@@ -1655,6 +1752,7 @@ async function runRoutineBroadcast(sock, hubJid, routine, isTest = false) {
       console.log(`[ROUTINE][${routine.id}] Terkirim ke: ${grpName} (${ok}/${targets.length})`);
     } catch (e) {
       fail++;
+      failedGroups.push({ name: grpName, reason: e.message });
       console.log(`[ROUTINE][${routine.id}] Gagal ke ${grpName}: ${e.message}`);
     }
 
@@ -1664,21 +1762,29 @@ async function runRoutineBroadcast(sock, hubJid, routine, isTest = false) {
   }
 
   rtnRunning = false;
-  await reply(
+  let summary =
     `✅ *ROUTINE ${routine.id} ${isTest ? "(TEST) " : ""}SELESAI*\n` +
-    `📊 Hasil: ${ok} terkirim, ${fail} gagal dari ${targets.length} grup target.`
-  );
+    `📊 Hasil: ${ok} terkirim, ${fail} gagal dari ${targets.length} grup target.`;
+  if (failedGroups.length) {
+    summary += `\n\n❌ *Grup yang gagal:*\n` + failedGroups.map((f, idx) => `${idx + 1}. ${f.name} — _${f.reason}_`).join("\n");
+  }
+  await reply(summary);
 }
 
-// ---------- Scheduler: cek jadwal one-shot & routine harian tiap 30 detik ----------
+// ---------- Scheduler: cek jadwal one-shot, routine harian, reminder & rekap tiap 30 detik ----------
 function startScheduler() {
   setInterval(async () => {
     if (!sockRef || !data.hubJid) return;
 
+    const now = new Date();
+    const nowMs = now.getTime();
+    const pad = (n) => String(n).padStart(2, "0");
+    const currentTime = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
+    const currentDate = dateKey(now);
+
     // 1. One-shot schedule broadcast
     if (!bcRunning && data.schedules && data.schedules.length) {
-      const now = Date.now();
-      const due = data.schedules.find((j) => j.runAt <= now);
+      const due = data.schedules.find((j) => j.runAt <= nowMs);
       if (due) {
         data.schedules = data.schedules.filter((j) => j.id !== due.id);
         saveData();
@@ -1689,11 +1795,6 @@ function startScheduler() {
 
     // 2. Daily Routine broadcast ke grup target
     if (!rtnRunning && data.routines && data.routines.length && data.routineTargets && data.routineTargets.length) {
-      const now = new Date();
-      const pad = (n) => String(n).padStart(2, "0");
-      const currentTime = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
-      const currentDate = dateKey(now);
-
       const dueRoutine = data.routines.find(
         (r) => r.enabled !== false && r.time === currentTime && r.lastRunDate !== currentDate
       );
@@ -1703,6 +1804,57 @@ function startScheduler() {
         saveData();
         console.log(`[ROUTINE] Menjalankan routine harian ${dueRoutine.id} (${dueRoutine.time})`);
         await runRoutineBroadcast(sockRef, data.hubJid, dueRoutine, false);
+      }
+    }
+
+    // 3. Auto-reminder lead pending > 30 menit (jam 08:00-22:00 WIB, interval 60 menit)
+    const hour = now.getHours();
+    if (
+      data.reminderEnabled !== false &&
+      hour >= 8 &&
+      hour < 22 &&
+      nowMs - (data.lastReminderTs || 0) >= 3600000
+    ) {
+      const overdue = Object.entries(data.pending || {}).filter(([, n]) => n.ts && nowMs - n.ts >= 1800000);
+      if (overdue.length) {
+        data.lastReminderTs = nowMs;
+        saveData();
+        const lines = overdue.slice(0, 10).map(([code, n]) => {
+          const mins = Math.floor((nowMs - n.ts) / 60000);
+          return `• *${code}* (${n.groupName}) — ${mins} mnt lalu`;
+        });
+        const extra = overdue.length > 10 ? `\n_...dan ${overdue.length - 10} lainnya (cek *.list*)_` : "";
+        await sockRef.sendMessage(data.hubJid, {
+          text: `⏰ *REMINDER LEAD PENDING (${overdue.length})*\nBelum direspon >30 menit:\n\n${lines.join("\n")}${extra}`,
+        });
+      }
+    }
+
+    // 4. Rekap harian otomatis jam 22:00 WIB
+    if (currentTime === "22:00" && data.lastDailySummaryDate !== currentDate) {
+      data.lastDailySummaryDate = currentDate;
+      saveData();
+      const todayStats = data.stats?.daily?.[currentDate];
+      const pendingCount = Object.keys(data.pending || {}).length;
+      if (!todayStats || !todayStats.total) {
+        await sockRef.sendMessage(data.hubJid, {
+          text: `📊 *REKAP HARIAN (${currentDate})*\n\nBelum ada lead masuk hari ini.\n⏳ Sisa pending: ${pendingCount}`,
+        });
+      } else {
+        const top = (obj, n) =>
+          Object.entries(obj || {})
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, n)
+            .map(([k, v], i) => `${i + 1}. ${k} — ${v}x`)
+            .join("\n") || "-";
+        await sockRef.sendMessage(data.hubJid, {
+          text:
+            `📊 *REKAP HARIAN (${currentDate})*\n\n` +
+            `🔔 Total lead masuk: *${todayStats.total}*\n` +
+            `⏳ Sisa belum di-done: *${pendingCount}*\n\n` +
+            `🔑 *Keyword teratas:*\n${top(todayStats.kw, 5)}\n\n` +
+            `👥 *Grup teratas:*\n${top(todayStats.grp, 5)}`,
+        });
       }
     }
   }, 30000);
