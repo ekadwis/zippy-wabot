@@ -183,8 +183,8 @@ let data = {
   routineTargets: [], // daftar grup target promosi: [{ jid, name }]
   routines: [], // jadwal routine harian: [{ id, time, text, image, enabled, lastRunDate }]
   routineSeq: 0, // counter id routine
-  routineDelayMin: 20, // jeda min antar grup (detik)
-  routineDelayMax: 40, // jeda max antar grup (detik)
+  routineDelayMin: 60, // jeda min antar grup (detik)
+  routineDelayMax: 180, // jeda max antar grup (detik)
   reminderEnabled: true, // pengingat otomatis lead pending > 30 menit
   lastReminderTs: 0, // timestamp reminder terakhir
   lastDailySummaryDate: null, // tanggal rekap harian terakhir ("YYYY-MM-DD")
@@ -415,7 +415,9 @@ async function start() {
         }
         if (gistResult.loadedSettings) {
           const localIgnore = settings.ignoreKeywords;
+          const localOwner = settings.ownerNumber;
           Object.assign(settings, gistResult.loadedSettings);
+          if (localOwner) settings.ownerNumber = localOwner;
           if (!Array.isArray(settings.ignoreKeywords) && Array.isArray(localIgnore)) {
             settings.ignoreKeywords = localIgnore;
           }
@@ -784,7 +786,7 @@ async function handleCommand(sock, hubJid, text) {
         "*.rtn addgrup <index/jid>* — tambah grup target (bisa koma: 1, 2, 3)\n" +
         "*.rtn delgrup <index/jid>* — hapus grup dari target\n" +
         "*.rtn cleargrup* — kosongkan semua target grup\n" +
-        "*.rtn jeda <min> <max>* — jeda per grup dlm detik (default 20 40)\n" +
+        "*.rtn jeda <min> <max>* — jeda per grup dlm detik (default 60 180)\n" +
         "*.rtn list* — lihat daftar routine harian\n" +
         "*.rtn add <HH:MM> <pesan>* — tambah routine teks\n" +
         "*.rtn addimg <HH:MM> <url> <pesan>* — tambah routine + URL gambar\n" +
@@ -1374,7 +1376,7 @@ async function handleCommand(sock, hubJid, text) {
           "*.rtn addgrup <index/jid>* — tambah target (bisa koma: 1, 2, 3)\n" +
           "*.rtn delgrup <index/jid>* — hapus grup dari target\n" +
           "*.rtn cleargrup* — kosongkan semua target grup\n" +
-          "*.rtn jeda <min> <max>* — atur jeda dlm detik (default 20 40)\n\n" +
+          "*.rtn jeda <min> <max>* — atur jeda dlm detik (default 60 180)\n\n" +
           "━━ *JADWAL & KONTEN ROUTINE* ━━\n" +
           "*.rtn list* — lihat semua routine harian\n" +
           "*.rtn add <HH:MM> <pesan>* — tambah routine teks\n" +
@@ -1399,7 +1401,7 @@ async function handleCommand(sock, hubJid, text) {
           const jid = typeof g === "object" ? g.jid : g;
           out += `${i + 1}. ${name}\n   ${jid}\n`;
         });
-        out += `\n⏱️ Jeda per grup: ${data.routineDelayMin || 20}-${data.routineDelayMax || 40} detik`;
+        out += `\n⏱️ Jeda per grup: ${data.routineDelayMin || 60}-${data.routineDelayMax || 180} detik`;
         await reply(out);
         break;
       }
@@ -1517,7 +1519,7 @@ async function handleCommand(sock, hubJid, text) {
           out += `   💬 ${(r.text || "(gambar saja)").slice(0, 60)}${(r.text || "").length > 60 ? "..." : ""}\n`;
           out += `   📅 Terakhir jalan: ${r.lastRunDate || "belum pernah"}\n\n`;
         });
-        out += `👥 Target: ${data.routineTargets?.length || 0} grup | ⏱️ Jeda: ${data.routineDelayMin || 20}-${data.routineDelayMax || 40}s\n\n`;
+        out += `👥 Target: ${data.routineTargets?.length || 0} grup | ⏱️ Jeda: ${data.routineDelayMin || 60}-${data.routineDelayMax || 180}s\n\n`;
         out += `Opsi: *.rtn toggle <id>* | *.rtn test <id>* | *.rtn del <id>*`;
         await reply(out);
         break;
@@ -1649,7 +1651,8 @@ async function runBroadcast(sock, hubJid, payload, label = "") {
   const dMax = payload.delayMax ?? 100;
   let ok = 0,
     fail = 0,
-    skip = 0;
+    skip = 0,
+    consecutiveFail = 0;
 
   await reply(`🚀 Broadcast${label ? ` (${label})` : ""} dimulai ke ${numbers.length} nomor...`);
 
@@ -1673,11 +1676,17 @@ async function runBroadcast(sock, hubJid, payload, label = "") {
           await sock.sendMessage(target, { text: msgText });
         }
         ok++;
+        consecutiveFail = 0;
         console.log(`[BC] terkirim: ${num} (${ok}/${numbers.length})`);
       }
     } catch (e) {
       fail++;
+      consecutiveFail++;
       console.log(`[BC] gagal ${num}: ${e.message}`);
+      if (consecutiveFail >= 3) {
+        await reply(`⚠️ Broadcast dihentikan otomatis karena gagal kirim 3x berturut-turut (antisipasi limit/suspend WA).`);
+        break;
+      }
     }
 
     if ((i + 1) % 5 === 0) await reply(`📊 Progress: ${i + 1}/${numbers.length} (✅${ok} ⏭️${skip} ❌${fail})`);
@@ -1710,9 +1719,9 @@ async function runRoutineBroadcast(sock, hubJid, routine, isTest = false) {
   rtnStop = false;
   const reply = (t) => (hubJid ? sock.sendMessage(hubJid, { text: t }) : null);
   const targets = [...data.routineTargets];
-  const dMin = data.routineDelayMin ?? 20;
-  const dMax = data.routineDelayMax ?? 40;
-  let ok = 0, fail = 0;
+  const dMin = data.routineDelayMin ?? 60;
+  const dMax = data.routineDelayMax ?? 180;
+  let ok = 0, fail = 0, consecutiveFail = 0;
   const failedGroups = [];
 
   await reply(
@@ -1749,11 +1758,17 @@ async function runRoutineBroadcast(sock, hubJid, routine, isTest = false) {
         await sock.sendMessage(targetJid, { text: msgText });
       }
       ok++;
+      consecutiveFail = 0;
       console.log(`[ROUTINE][${routine.id}] Terkirim ke: ${grpName} (${ok}/${targets.length})`);
     } catch (e) {
       fail++;
+      consecutiveFail++;
       failedGroups.push({ name: grpName, reason: e.message });
       console.log(`[ROUTINE][${routine.id}] Gagal ke ${grpName}: ${e.message}`);
+      if (consecutiveFail >= 3) {
+        await reply(`⚠️ Routine *${routine.id}* dihentikan otomatis karena gagal kirim ke 3 grup berturut-turut (antisipasi limit/suspend WA).`);
+        break;
+      }
     }
 
     if (i < targets.length - 1 && !rtnStop) {
