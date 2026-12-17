@@ -487,7 +487,17 @@ async function start() {
         const reconnect = code !== DisconnectReason.loggedOut;
         console.log(`Koneksi putus (code=${code || "unknown"}). Reconnect: ${reconnect}`);
         if (reconnect) {
-          scheduleReconnect();
+          if (code === DisconnectReason.restartRequired) {
+            // Pairing baru saja selesai (515): reconnect cepat tanpa backoff
+            if (!reconnectTimer) {
+              reconnectTimer = setTimeout(() => {
+                reconnectTimer = null;
+                start();
+              }, 1000);
+            }
+          } else {
+            scheduleReconnect();
+          }
         } else {
           console.log("Logout. Hapus folder 'sesi_baru' lalu jalankan ulang untuk scan QR baru.");
           flushDataSync();
