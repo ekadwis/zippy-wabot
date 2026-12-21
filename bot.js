@@ -188,6 +188,10 @@ let data = {
   reminderEnabled: true, // pengingat otomatis lead pending > 30 menit
   lastReminderTs: 0, // timestamp reminder terakhir
   lastDailySummaryDate: null, // tanggal rekap harian terakhir ("YYYY-MM-DD")
+  sleepEnabled: true, // jam istirahat / sleep mode (stop pantau & broadcast sementara)
+  sleepStart: "23:00", // jam mulai sleep (WIB)
+  sleepEnd: "06:00", // jam selesai sleep (WIB)
+  autoDoneMinutes: 90, // otomatis hapus/done pending jika tidak direspon > 90 menit
   stats: { log: [], daily: {} }, // log notif + agregat harian
 };
 
@@ -367,8 +371,45 @@ function cutoffYesterday() {
   d.setHours(0, 0, 0, 0);
   return d.getTime() - 86400000;
 }
+// cek apakah sedang masuk jam sleep/istirahat (mendukung rentang lewat tengah malam, mis. 23:00-06:00)
+function parseHHMM(str) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec((str || "").trim());
+  if (!m) return null;
+  const h = parseInt(m[1], 10);
+  const min = parseInt(m[2], 10);
+  if (h < 0 || h > 23 || min < 0 || min > 59) return null;
+  return h * 60 + min;
+}
+function isSleepTime(now = new Date()) {
+  if (data.sleepEnabled === false) return false;
+  const startM = parseHHMM(data.sleepStart || "23:00");
+  const endM = parseHHMM(data.sleepEnd || "06:00");
+  if (startM === null || endM === null || startM === endM) return false;
+  const curM = now.getHours() * 60 + now.getMinutes();
+  return startM > endM ? curM >= startM || curM < endM : curM >= startM && curM < endM;
+}
+
+// otomatis hapus/done notif pending yang sudah lewat batas waktu (default 90 menit)
+function autoDoneExpiredPending(nowMs = Date.now()) {
+  const mins = data.autoDoneMinutes ?? 90;
+  if (mins <= 0 || !data.pending) return;
+  const maxAgeMs = mins * 60 * 1000;
+  let removed = 0;
+  for (const [code, n] of Object.entries(data.pending)) {
+    if (n.ts && nowMs - n.ts >= maxAgeMs) {
+      delete data.pending[code];
+      removed++;
+    }
+  }
+  if (removed > 0) {
+    saveData();
+    console.log(`[AUTO-DONE] ${removed} notif pending (> ${mins} menit) otomatis di-done.`);
+  }
+}
+
 // auto-hapus data lama (pending & log mentah) di luar hari ini+kemarin
 function pruneOld() {
+  autoDoneExpiredPending();
   const cutoff = cutoffYesterday();
   let changed = false;
   for (const [code, n] of Object.entries(data.pending)) {
@@ -661,6 +702,11 @@ async function handleMessage(sock, msg) {
     return;
   }
 
+  // ===== SLEEP MODE: abaikan pemantauan & auto-detect grup saat jam istirahat =====
+  if (isSleepTime()) {
+    return;
+  }
+
   // ===== DETEKSI KEYWORD di grup yang dipantau =====
   if (data.monitored[jid] && jid !== data.hubJid) {
     const hit = matchKeyword(text);
@@ -789,6 +835,7 @@ async function handleCommand(sock, hubJid, text) {
         "*.kw* / *.kw add <kata>* / *.kw del <kata>* — keyword\n" +
         "*.kw ignore* / *.kw ignore add/del <kata>* — kata blacklist\n" +
         "*.reminder on/off* — pengingat lead pending (>30 mnt)\n" +
+        "*.sleep* / *.sleep on/off* / *.sleep set HH:MM HH:MM* — jam tidur bot\n" +
         "*.ping* — cek bot hidup\n" +
         "*.sethere* — set hub notif\n\n" +
         "━━━ *BROADCAST RUTIN GRUP (promosi)* ━━━\n" +
@@ -1029,11 +1076,47 @@ async function handleCommand(sock, hubJid, text) {
       break;
     }
 
+    case ".sleep": {
+      const sub = (parts[1] || "").toLowerCase();
+      if (sub === "on") {
+        data.sleepEnabled = true;
+        saveData();
+        await reply(`😴 Sleep mode: *ON* (${data.sleepStart || "23:00"}–${data.sleepEnd || "06:00"} WIB)`);
+      } else if (sub === "off") {
+        data.sleepEnabled = false;
+        saveData();
+        await reply("☀️ Sleep mode: *OFF* (bot aktif 24 jam)");
+      } else if (sub === "set") {
+        const s = parts[2];
+        const e = parts[3];
+        if (parseHHMM(s) === null || parseHHMM(e) === null) {
+          await reply("Format: *.sleep set <HH:MM> <HH:MM>*\nContoh: .sleep set 23:00 06:00");
+          break;
+        }
+        const padT = (t) => t.split(":").map((x) => String(x).padStart(2, "0")).join(":");
+        data.sleepStart = padT(s);
+        data.sleepEnd = padT(e);
+        data.sleepEnabled = true;
+        saveData();
+        await reply(`😴 Jam sleep diatur ke *${data.sleepStart}–${data.sleepEnd}* WIB (*ON*)`);
+      } else {
+        const sleeping = isSleepTime();
+        await reply(
+          `😴 *SLEEP MODE:* ${data.sleepEnabled !== false ? "ON" : "OFF"}\n` +
+          `⏰ Jadwal: *${data.sleepStart || "23:00"}–${data.sleepEnd || "06:00"}* WIB\n` +
+          `📌 Kondisi sekarang: ${sleeping ? "😴 Sedang tidur" : "🟢 Aktif"}\n\n` +
+          `Pakai: *.sleep on* | *.sleep off* | *.sleep set 23:00 06:00*`
+        );
+      }
+      break;
+    }
+
     case ".ping":
       await reply(
         `🟢 Bot aktif. ${fmtTime()}\n` +
         `Dipantau: ${Object.keys(data.monitored).length} grup | Pending: ${Object.keys(data.pending).length}\n` +
         `Target Routine: ${data.routineTargets?.length || 0} grup | Routines: ${data.routines?.length || 0} jadwal\n` +
+        `😴 Sleep: ${data.sleepEnabled !== false ? `${data.sleepStart || "23:00"}-${data.sleepEnd || "06:00"} WIB${isSleepTime() ? " (sedang tidur)" : ""}` : "OFF"}\n` +
         (GIST_ENABLED
           ? `☁️ Gist sync: ${lastGistSync ? lastGistSync.toLocaleString("id-ID") : "belum sync"}${gistSyncPending ? " (antri...)" : ""}`
           : "⚠️ Gist: tidak aktif (GIST_ID/GIST_TOKEN belum di-set)")
@@ -1806,6 +1889,12 @@ function startScheduler() {
     const pad = (n) => String(n).padStart(2, "0");
     const currentTime = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
     const currentDate = dateKey(now);
+
+    // 0. Auto-done notif pending > 90 menit
+    autoDoneExpiredPending(nowMs);
+
+    // Skip jadwal broadcast/routine/reminder saat jam sleep
+    if (isSleepTime(now)) return;
 
     // 1. One-shot schedule broadcast
     if (!bcRunning && data.schedules && data.schedules.length) {
